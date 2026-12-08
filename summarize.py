@@ -83,9 +83,40 @@ def duration(ms):
     return str(timedelta(seconds=round(ms / 1000)))
 
 
-def total(values):
+def known_numbers(values):
+    """Return numeric values while excluding booleans, which are not metrics."""
+    return [
+        value
+        for value in values
+        if isinstance(value, (int, float, Decimal))
+        and not isinstance(value, bool)
+    ]
+
+
+def has_partial(values):
+    """Return whether a value is known for only some of the supplied turns."""
+    known = known_numbers(values)
+    return bool(known) and len(known) != len(values)
+
+
+def has_nonzero_known_values(values):
+    """Return whether at least one numeric value has a nonzero contribution."""
+    known = known_numbers(values)
+    return bool(known) and sum(known) != 0
+
+
+def has_nonzero_activity(activities):
+    """Return whether at least one recorded thought or tool count is nonzero."""
+    return any(
+        number(activity[index]) and activity[index] != 0
+        for activity in activities
+        for index in (0, 1)
+    )
+
+
+def total(values, compact_partial=False):
     """Format a sum, identifying missing turn values instead of treating them as zero."""
-    known = [value for value in values if number(value)]
+    known = known_numbers(values)
     if not known:
         return "unavailable"
     result = sum(known)
@@ -94,19 +125,24 @@ def total(values):
         if isinstance(result, int)
         else f"{result:,.6f}".rstrip("0").rstrip(".")
     )
-    if len(known) != len(values):
-        text += f" (partial: {len(known)}/{len(values)} turns)"
+    if has_partial(values):
+        text += "*" if compact_partial else f" (partial: {len(known)}/{len(values)} turns)"
     return text
 
 
-def credit_cost(values):
+def credit_cost(values, compact_partial=False):
     """Estimate the euro value of recorded credits, not the amount billed."""
     known = [Decimal(str(value)) for value in values if number(value)]
     if not known:
         return "unavailable"
     amount = sum(known) * USD_PER_CREDIT * USD_TO_EUR
     text = f"{amount:,.4f}"
-    return f"≈€{text}" + (" (partial)" if len(known) != len(values) else "")
+    partial = has_partial(values)
+    if partial:
+        text = f"≈€{text}*" if compact_partial else f"≈€{text} (partial)"
+    else:
+        text = f"≈€{text}"
+    return text
 
 
 def align_credit_values(values):
@@ -114,11 +150,14 @@ def align_credit_values(values):
     parts = []
     for value in values:
         amount, separator, suffix = value.partition(" ")
+        marker = "*" if amount.endswith("*") else ""
+        if marker:
+            amount = amount[:-1]
         integer, dot, fraction = amount.partition(".")
         if integer.lstrip("-").replace(",", "").isdigit() and (
             not dot or fraction.isdigit()
         ):
-            parts.append((integer, dot + fraction, separator + suffix))
+            parts.append((integer, dot + fraction + marker, separator + suffix))
         else:
             parts.append(None)
     left = max((len(part[0]) for part in parts if part is not None), default=0)
@@ -186,10 +225,13 @@ def format_tokens(inputs, cached, outputs):
     return f"{inputs}({cached})/{outputs}"
 
 
-def usage(requests, color=False):
+def usage_totals(requests, color=False, compact_partial=False):
     inputs, cached, outputs = [
         styled(
-            total([token_values(request, field) for request in requests]),
+            total(
+                [token_values(request, field) for request in requests],
+                compact_partial=compact_partial,
+            ),
             STYLE_VALUE,
             color,
         )
@@ -205,7 +247,7 @@ def model_names(request):
     return names
 
 
-def tier_suffix(requests):
+def tier_suffix(requests, compact_partial=False):
     tiers = []
     for request in requests:
         config = request.get("modelConfiguration")
@@ -216,11 +258,9 @@ def tier_suffix(requests):
         return ""
     values = sorted(set(tiers))
     label = "request tier" if len(values) == 1 else "request tiers"
-    partial = (
-        f"; partial: {len(tiers)}/{len(requests)} requests"
-        if len(tiers) < len(requests)
-        else ""
-    )
+    partial = "*" if compact_partial and len(tiers) < len(requests) else ""
+    if len(tiers) < len(requests) and not compact_partial:
+        partial = f"; partial: {len(tiers)}/{len(requests)} requests"
     return f" ({label}: {', '.join(values)}{partial})"
 
 
@@ -415,25 +455,40 @@ def estimated_end(request):
     """Estimate the turn end using elapsed time and later recorded events."""
     start = request.get("timestamp")
     elapsed = request.get("elapsedMs")
-    if not number(start) or not number(elapsed) or elapsed < 0:
+    if (
+        not isinstance(start, (int, float, Decimal))
+        or isinstance(start, bool)
+        or not isinstance(elapsed, (int, float, Decimal))
+        or isinstance(elapsed, bool)
+        or elapsed < 0
+    ):
         return None
-    end = start + elapsed
+    end = Decimal(str(start)) + Decimal(str(elapsed))
     response = request.get("response")
     if isinstance(response, list):
         for item in response:
             if not isinstance(item, dict):
                 continue
             completed = item.get("completedAt")
-            if number(completed):
-                end = max(end, completed)
+            if (
+                isinstance(completed, (int, float, Decimal))
+                and not isinstance(completed, bool)
+            ):
+                end = max(end, Decimal(str(completed)))
             started = item.get("reasoningStartedAt")
             reasoning_duration = item.get("reasoningDurationMs")
-            if number(started):
-                reasoning_end = started + (
+            if (
+                isinstance(started, (int, float, Decimal))
+                and not isinstance(started, bool)
+            ):
+                duration_value = (
                     reasoning_duration
-                    if number(reasoning_duration) and reasoning_duration >= 0
+                    if isinstance(reasoning_duration, (int, float, Decimal))
+                    and not isinstance(reasoning_duration, bool)
+                    and reasoning_duration >= 0
                     else 0
                 )
+                reasoning_end = Decimal(str(started)) + Decimal(str(duration_value))
                 end = max(end, reasoning_end)
     return end
 
@@ -515,13 +570,19 @@ def cost_suffix(cost, color):
     return f" ({styled(cost, STYLE_VALUE, color)})" if cost else ""
 
 
-def usage_description(requests, credits, models, color, costs=False):
+def usage_description(requests, credits, models, color, costs=False, compact_partial=False):
     """Emphasize usage values separately from their labels."""
-    tokens = usage(requests, color)
+    tokens = usage_totals(requests, color, compact_partial=compact_partial)
     credits = styled(credits, STYLE_VALUE, color)
-    cost = credit_cost([r.get("copilotCredits") for r in requests]) if costs else ""
+    cost = credit_cost(
+        [r.get("copilotCredits") for r in requests],
+        compact_partial=compact_partial,
+    ) if costs else ""
     models = styled(
-        (", ".join(models) or "unavailable") + tier_suffix(requests), STYLE_MODEL, color
+        (", ".join(models) or "unavailable")
+        + tier_suffix(requests, compact_partial=compact_partial),
+        STYLE_MODEL,
+        color,
     )
     return f"{tokens} input(cached)/output tokens; {credits} credits{cost_suffix(cost, color)}; models: {models}"
 
@@ -566,18 +627,24 @@ def render_request(index, request, detailed, color=False, costs=False, duplicate
         print(f"     {styled(compact(message_text(request)), STYLE_PROMPT, color)}")
     statistics = usage_description(
         [request],
-        total([request.get("copilotCredits")]),
+        total([request.get("copilotCredits")], compact_partial=True),
         model_names(request),
         color,
         costs,
+        compact_partial=True,
     )
     print(f"     {statistics}")
     if len(model_usage(request)) > 1:
         for name, entries in model_groups(request).items():
             label = styled(
-                (name or "unknown") + tier_suffix([request]), STYLE_MODEL, color
+                (name or "unknown")
+                + tier_suffix([request], compact_partial=True),
+                STYLE_MODEL,
+                color,
             )
-            tokens = usage([{"modelTotals": entries}], color)
+            tokens = usage_totals(
+                [{"modelTotals": entries}], color, compact_partial=True
+            )
             print(f"       {label}: {tokens} input(cached)/output tokens")
     system = system_prompt(request)
     if detailed or system is not None:
@@ -617,6 +684,30 @@ def render_request(index, request, detailed, color=False, costs=False, duplicate
             )
 
 
+def chat_summary_has_partial_data(requests):
+    """Return whether a chat summary has a metric with missing turn values."""
+    if any(
+        has_partial([token_values(request, field) for request in requests])
+        for field in ("inputTokens", "cachedTokens", "outputTokens")
+    ):
+        return True
+    if has_partial([request.get("copilotCredits") for request in requests]):
+        return True
+    activities = [activity_counts(request) for request in requests]
+    if any(
+        has_partial([activity[index] for activity in activities])
+        for index in (0, 1)
+    ):
+        return True
+    tiers = []
+    for request in requests:
+        config = request.get("modelConfiguration")
+        tier = config.get("tier") if isinstance(config, dict) else None
+        if isinstance(tier, str) and tier.strip():
+            tiers.append(tier)
+    return bool(tiers) and len(tiers) != len(requests)
+
+
 def summarize(
     path,
     data,
@@ -627,9 +718,12 @@ def summarize(
     responses=True,
     show_note=True,
     duplicates=None,
+    partial_legend=None,
 ):
     """Validate an export and print its session and per-prompt summaries."""
     requests = export_requests(data)
+    if partial_legend is None:
+        partial_legend = chat_summary_has_partial_data(requests)
 
     starts = [r.get("timestamp") for r in requests]
     ends = [end for r in requests if (end := estimated_end(r)) is not None]
@@ -639,11 +733,22 @@ def summarize(
     timing_partial = len(known_starts) != len(requests) or len(ends) != len(requests)
     models = sorted({name for r in requests for name in model_names(r)})
     # Per-turn credits differ from the separately recorded session snapshot.
-    credits = total([r.get("copilotCredits") for r in requests])
+    credits = total(
+        [r.get("copilotCredits") for r in requests], compact_partial=True
+    )
     if show_note:
         print(
             styled(
                 "Cached tokens are included in input; thought-token counts are unavailable.",
+                STYLE_NOTE,
+                color,
+            )
+        )
+        print()
+    if partial_legend:
+        print(
+            styled(
+                "* = partial turn data (at least one turn is missing a value for this metric).",
                 STYLE_NOTE,
                 color,
             )
@@ -655,9 +760,13 @@ def summarize(
         f"  {styled(timestamp(start), STYLE_TIME, color)} -- {styled(timestamp(end), STYLE_TIME, color)} (estimated end"
         f"{', partial' if timing_partial else ''}); span {styled(duration(span), STYLE_TIME, color)}"
     )
-    statistics = usage_description(requests, credits, models, color, costs)
+    statistics = usage_description(
+        requests, credits, models, color, costs, compact_partial=True
+    )
     activity = activity_description(
-        [activity_counts(request) for request in requests], color
+        [activity_counts(request) for request in requests],
+        color,
+        compact_partial=True,
     )
     print(
         f"  {styled(len(requests), STYLE_VALUE, color)} prompts; {activity}; {statistics}"
@@ -720,19 +829,41 @@ def activity_counts(request):
     )
 
 
-def activity_totals(activities):
-    thoughts = total([activity[0] for activity in activities]) if activities else "0"
-    tools = total([activity[1] for activity in activities]) if activities else "0"
+def activity_totals(activities, compact_partial=False):
+    thoughts = (
+        total(
+            [activity[0] for activity in activities],
+            compact_partial=compact_partial,
+        )
+        if activities
+        else "0"
+    )
+    tools = (
+        total(
+            [activity[1] for activity in activities],
+            compact_partial=compact_partial,
+        )
+        if activities
+        else "0"
+    )
     return thoughts, tools
 
 
-def activity_description(activities, color):
-    thoughts, tools = activity_totals(activities)
+def activity_description(activities, color, compact_partial=False):
+    thoughts, tools = activity_totals(
+        activities, compact_partial=compact_partial
+    )
     return f"{styled(thoughts, STYLE_VALUE, color)} thoughts; {styled(tools, STYLE_VALUE, color)} tool calls"
 
 
 def summarize_overall(
-    chats, files_requested, color=False, detailed=False, costs=False, file_count=None
+    chats,
+    files_requested,
+    color=False,
+    detailed=False,
+    costs=False,
+    file_count=None,
+    show_partial_legend=True,
 ):
     """Combine exports, attributing prompts, credits and activity to unambiguous models."""
     files_read = len(chats) if file_count is None else file_count
@@ -803,34 +934,44 @@ def summarize_overall(
             f"  Per-model totals may be incomplete: {missing_models} turns without model totals."
         )
     if unattributed_credits:
-        unattributed_cost = credit_cost(unattributed_credits) if costs else ""
+        unattributed_cost = (
+            credit_cost(unattributed_credits, compact_partial=True) if costs else ""
+        )
         print(
             f"  Unattributed prompts: {styled(len(unattributed_credits), STYLE_VALUE, color)} (missing or multiple models)"
         )
-        print(
-            f"  Unattributed credits: {styled(total(unattributed_credits), STYLE_VALUE, color)}"
-            f"{cost_suffix(unattributed_cost, color)}"
-            " (missing or multiple models)"
-        )
-        print(
-            f"  Unattributed activity: {activity_description(unattributed_activity, color)}"
-        )
+        if has_nonzero_known_values(unattributed_credits):
+            print(
+                f"  Unattributed credits: {styled(total(unattributed_credits, compact_partial=True), STYLE_VALUE, color)}"
+                f"{cost_suffix(unattributed_cost, color)}"
+                " (missing or multiple models)"
+            )
+        if has_nonzero_activity(unattributed_activity):
+            print(
+                f"  Unattributed activity: {activity_description(unattributed_activity, color, compact_partial=True)}"
+            )
 
     rows = []
     model_names_sorted = sorted(
         model_requests, key=lambda value: (value is None, value or "")
     )
     for name in model_names_sorted:
-        thoughts, tools = activity_totals(model_activity[name])
+        thoughts, tools = activity_totals(
+            model_activity[name], compact_partial=True
+        )
         chat_count = str(sum(name in names for names, _ in chat_models))
         if any(incomplete and name not in names for names, incomplete in chat_models):
             chat_count += " (at least)"
         rows.append(
             (
                 (name if name is not None else "(unknown model)")
-                + (tier_suffix(model_requests[name]) if detailed else ""),
+                + (
+                    tier_suffix(model_requests[name], compact_partial=True)
+                    if detailed
+                    else ""
+                ),
                 chat_count,
-                total(model_prompts[name]),
+                total(model_prompts[name], compact_partial=True),
                 model_requests[name],
                 model_credits[name],
                 thoughts,
@@ -838,7 +979,8 @@ def summarize_overall(
             )
         )
     thoughts, tools = activity_totals(
-        [activity_counts(request) for request in requests]
+        [activity_counts(request) for request in requests],
+        compact_partial=True,
     )
     rows.append(
         (
@@ -857,20 +999,39 @@ def summarize_overall(
             label,
             chat_count,
             prompts,
-            *(total([token_values(turn, field) for turn in turns]) for field in fields),
-            total(credits),
+            *(
+                total(
+                    [token_values(turn, field) for turn in turns],
+                    compact_partial=True,
+                )
+                for field in fields
+            ),
+            total(credits, compact_partial=True),
             thoughts,
             tools,
-            credit_cost(credits) if costs else "",
+            credit_cost(credits, compact_partial=True) if costs else "",
         )
         for label, chat_count, prompts, turns, credits, thoughts, tools in rows
     ]
+    partial_present = any("*" in str(value) for row in render_rows for value in row)
+    if unattributed_credits:
+        partial_present = partial_present or has_partial(unattributed_credits)
+    if detailed:
+        for name in model_names_sorted:
+            activities = model_activity[name]
+            known = sum(activity[1] is not None for activity in activities)
+            if known and known != len(activities):
+                partial_present = True
     credit_cells = align_credit_values([row[6] for row in render_rows])
     widths = [max(len(value) for value in column) for column in zip(*render_rows)]
 
     def aligned(value, width, rendered):
         return " " * (width - len(value)) + rendered
 
+    if partial_present and show_partial_legend:
+        print(
+            f"  {styled('* = partial turn data (at least one turn is missing a value for this metric).', STYLE_NOTE, color)}"
+        )
     for index, (
         label,
         chat_count,
@@ -915,7 +1076,7 @@ def summarize_overall(
                     or "none"
                 )
                 if known != len(activities):
-                    breakdown += f" (partial: {known}/{len(activities)} turns)"
+                    breakdown += "*"
             else:
                 breakdown = "unavailable"
             print(f"    Tool calls by name: {breakdown}")
@@ -934,7 +1095,7 @@ def chat_sort_key(export, sort_by):
         return (-len(requests), *name)
     if sort_by == "timestamp":
         starts = [request.get("timestamp") for request in requests]
-        known = [value for value in starts if number(value)]
+        known = known_numbers(starts)
         return (not known, min(known) if known else 0, *name)
     if sort_by == "tokens":
         values = [
@@ -944,7 +1105,7 @@ def chat_sort_key(export, sort_by):
         ]
     else:
         values = [request.get("copilotCredits") for request in requests]
-    known = [value for value in values if number(value)]
+    known = known_numbers(values)
     if not known:
         return (2, 0, *name)
     return (0 if len(known) == len(values) else 1, -sum(known), *name)
@@ -1014,6 +1175,15 @@ def main():
         range(len(exports)),
         key=lambda index: chat_sort_key(exports[index], args.sort_by),
     )
+    first_partial_output = next(
+        (
+            output_index
+            for output_index, index in enumerate(order)
+            if chat_summary_has_partial_data(exports[index][1])
+        ),
+        None,
+    )
+    any_chat_partial = first_partial_output is not None
     for output_index, index in enumerate(order):
         path, requests, _ = exports[index]
         if output_index:
@@ -1028,8 +1198,15 @@ def main():
             responses=args.responses,
             show_note=output_index == 0,
             duplicates=duplicates[index],
+            partial_legend=output_index == first_partial_output,
         )
-    if len(args.inputs) > 1 and exports:
+    model_names_in_exports = {
+        name
+        for chat in chats
+        for request in chat
+        for name in model_names(request)
+    }
+    if len(args.inputs) > 1 or len(model_names_in_exports) > 1:
         print()
         summarize_overall(
             chats,
@@ -1038,6 +1215,7 @@ def main():
             detailed=args.detailed,
             costs=args.costs,
             file_count=len(exports),
+            show_partial_legend=not any_chat_partial,
         )
     return 1 if failed else 0
 

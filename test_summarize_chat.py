@@ -143,11 +143,12 @@ class SummarizeChatTests(unittest.TestCase):
         with redirect_stdout(output):
             summarize_chat.summarize_overall([requests[:2], requests[2:]], 2, detailed=True)
         overall = re.sub(r" {2,}", " ", output.getvalue())
-        self.assertIn("gpt-6-luna: 2 chats; 3 (partial: 3/4 turns) prompts;", overall)
+        self.assertIn("gpt-6-luna: 2 chats; 3* prompts;", overall)
         self.assertIn("41(8)/11 input(cached)/output tokens", overall)
         self.assertIn("gpt-6.1-terra: 1 chats; unavailable prompts;", overall)
         self.assertIn("Unattributed prompts: 1", overall)
-        self.assertIn("Tool calls by name: 1 view (partial: 3/4 turns)", overall)
+        self.assertIn("Tool calls by name: 1 view*", overall)
+        self.assertIn("* = partial turn data", overall)
         self.assertNotIn("GPT-6 Luna", overall)
 
     def test_model_selection_does_not_replace_recorded_usage_model(self):
@@ -177,7 +178,7 @@ class SummarizeChatTests(unittest.TestCase):
              "modelTotals": [{"model": "gpt-6-luna"}, {"model": "other"}], "response": []},
         ]
         output = self.render(requests)
-        self.assertIn("models: gpt-6-luna, other (request tiers: balance, speed; partial: 3/4 requests)", output)
+        self.assertIn("models: gpt-6-luna, other (request tiers: balance, speed*)", output)
         self.assertEqual(output.count("models: gpt-6-luna (request tier: balance)"), 1)
         self.assertIn("models: gpt-6-luna (request tier: speed)", output)
         self.assertIn("models: gpt-6-luna, other (request tier: balance)", output)
@@ -192,7 +193,7 @@ class SummarizeChatTests(unittest.TestCase):
                     )
                 text = re.sub(r" {2,}", " ", overall.getvalue())
                 if detailed:
-                    self.assertIn("gpt-6-luna (request tiers: balance, speed; partial: 3/4 requests):", text)
+                    self.assertIn("gpt-6-luna (request tiers: balance, speed*):", text)
                     self.assertIn("other (request tier: balance):", text)
                 else:
                     self.assertIn("gpt-6-luna:", text)
@@ -217,7 +218,7 @@ class SummarizeChatTests(unittest.TestCase):
             ([], "0 thoughts; 0 tool calls"),
             ([{}], "unavailable thoughts; unavailable tool calls"),
             ([{"response": [{"kind": "thinking"}, {"kind": "toolInvocationSerialized"}]}, {}],
-             "1 (partial: 1/2 turns) thoughts; 1 (partial: 1/2 turns) tool calls"),
+             "1* thoughts; 1* tool calls"),
         )
         for requests, expected in cases:
             for color in (False, True):
@@ -239,7 +240,8 @@ class SummarizeChatTests(unittest.TestCase):
             {"response": []},
         ]
         output = self.render(requests, costs=True)
-        self.assertIn("100 (partial: 2/3 turns) credits (≈€0.9258 (partial));", output)
+        self.assertIn("100* credits (≈€0.9258*);", output)
+        self.assertIn("* = partial turn data", output)
         self.assertIn("100 credits (≈€0.9258);", output)
         self.assertIn("0 credits (≈€0.0000);", output)
         self.assertIn("unavailable credits (unavailable);", output)
@@ -750,8 +752,9 @@ class SummarizeChatTests(unittest.TestCase):
         for detailed in (False, True):
             with self.subTest(detailed=detailed):
                 output = self.render(requests, detailed=detailed)
-                self.assertIn("10 (partial: 1/2 turns)(1 (partial: 1/2 turns))/2 (partial: 1/2 turns)", output)
-                self.assertIn("0.1 (partial: 1/2 turns) credits", output)
+                self.assertIn("10*(1*)/2* input(cached)/output tokens", output)
+                self.assertIn("0.1* credits", output)
+                self.assertIn("* = partial turn data", output)
                 self.assertIn("estimated end, partial", output)
                 self.assertEqual("Tool calls and thoughts: unavailable" in output, detailed)
                 self.assertEqual("System prompt: unavailable" in output, detailed)
@@ -824,17 +827,18 @@ class SummarizeChatTests(unittest.TestCase):
                 normalized = re.sub(r" {2,}", " ", overall)
                 normalized = re.sub(r"\s*/\s*", "/", normalized)
                 normalized = re.sub(r"\(\s+", "(", normalized)
-                self.assertIn("Total activity: 2 chats; 4 prompts; 40 (partial: 3/4 turns)(6 (partial: 3/4 turns))/10 (partial: 3/4 turns) input(cached)/output tokens; 1 credits (≈€0.0093); "
-                              "3 (partial: 3/4 turns) thoughts; 3 (partial: 3/4 turns) tool calls", normalized)
-                self.assertIn("alpha: 2 chats; 2 (partial: 2/3 turns) prompts; 20(4)/6 input(cached)/output tokens; 0.3 (partial: 2/3 turns) credits (≈€0.0028 (partial)); "
-                              "2 (partial: 2/3 turns) thoughts; 2 (partial: 2/3 turns) tool calls", normalized)
+                self.assertIn("Total activity: 2 chats; 4 prompts; 40*(6*)/10* input(cached)/output tokens; 1 credits (≈€0.0093); "
+                              "3* thoughts; 3* tool calls", normalized)
+                self.assertIn("alpha: 2 chats; 2* prompts; 20(4)/6 input(cached)/output tokens; 0.3* credits (≈€0.0028*); "
+                              "2* thoughts; 2* tool calls", normalized)
                 self.assertIn("beta: 1 chats; unavailable prompts; 20(2)/4 input(cached)/output tokens; unavailable credits (unavailable); "
                               "unavailable thoughts; unavailable tool calls", normalized)
                 self.assertIn("Unattributed prompts: 2 (missing or multiple models)", overall)
                 self.assertIn("Unattributed credits: 0.7", overall)
-                self.assertIn("Unattributed activity: 1 (partial: 1/2 turns) thoughts; "
-                              "1 (partial: 1/2 turns) tool calls", overall)
+                self.assertIn("Unattributed activity: 1* thoughts; "
+                              "1* tool calls", overall)
                 self.assertIn("1 turns without model totals", overall)
+                self.assertNotIn("(partial:", overall)
                 self.assertTrue(overall.rstrip().splitlines()[-1].strip().startswith("Total activity:"))
 
     def test_overall_excludes_failed_files_and_reports_unknown_models(self):
@@ -857,9 +861,9 @@ class SummarizeChatTests(unittest.TestCase):
         normalized = re.sub(r"\s*/\s*", "/", normalized)
         self.assertIn("(unknown model): 1 chats; unavailable prompts; 5(unavailable)/2 input(cached)/output tokens; unavailable credits", normalized)
         self.assertIn("Unattributed prompts: 1 (missing or multiple models)", overall)
-        self.assertIn("Unattributed credits: unavailable", overall)
+        self.assertNotIn("Unattributed credits:", overall)
         self.assertIn("unavailable thoughts; unavailable tool calls", overall)
-        self.assertIn("Unattributed activity: 0 thoughts; 0 tool calls", overall)
+        self.assertNotIn("Unattributed activity:", overall)
         self.assertIn("Total activity: 1 chats; 1 prompts; 5(unavailable)/2 input(cached)/output tokens; unavailable credits; 0 thoughts; 0 tool calls", normalized)
         self.assertIn("missing.json: not found", errors.getvalue())
 
@@ -923,8 +927,8 @@ class SummarizeChatTests(unittest.TestCase):
                     continue
                 lines = overall.splitlines()
                 for label, expected in (
-                    ("alpha:", "2 view, 1 bash, 1 unknown (partial: 2/4 turns)"),
-                    ("beta:", "none (partial: 1/2 turns)"),
+                    ("alpha:", "2 view, 1 bash, 1 unknown*"),
+                    ("beta:", "none*"),
                     ("gamma:", "unavailable"),
                     ("(unknown model):", "unavailable"),
                 ):
@@ -980,7 +984,7 @@ class SummarizeChatTests(unittest.TestCase):
             summarize_chat.summarize_overall([requests, []], 2)
         text = re.sub(r" {2,}", " ", output.getvalue())
         self.assertIn("alpha: 1 chats; 2 prompts;", text)
-        self.assertIn("0 (partial: 1/2 turns) thoughts", text)
+        self.assertIn("0* thoughts", text)
 
     def test_chat_counts_mark_unknown_model_data_as_lower_bound(self):
         chats = [
@@ -1027,7 +1031,7 @@ class SummarizeChatTests(unittest.TestCase):
                 integer_column = next(column for column in credit_columns if "11 " in column)
                 self.assertEqual(integer_column.index("11") + 2, decimals[0])
                 self.assertEqual(len({column.index("credits;") for column in credit_columns}), 1)
-                self.assertIn("123.4 (partial: 1/2 turns)", re.sub(r" {2,}", " ", text))
+                self.assertIn("123.4*", re.sub(r" {2,}", " ", text))
                 self.assertIn("unavailable credits", re.sub(r" {2,}", " ", text))
 
     def test_empty_and_invalid_exports(self):
